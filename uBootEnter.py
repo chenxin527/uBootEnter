@@ -3,8 +3,8 @@
 # Copyright (C) 2026 chenxin527
 
 """
-uBootEnter.py - 直接通过物理网卡发送 UBOOT:ABORT 以太网帧
-不依赖IP地址，链路未连通也能发送（网卡驱动允许的情况下）
+uBootEnter.py - U-Boot 网络中断工具
+通过物理网卡发送 UBOOT:ABORT 数据包，中断 U-Boot 自动启动流程
 
 用法:
   python uBootEnter.py list             # 列出物理网卡
@@ -13,12 +13,12 @@ uBootEnter.py - 直接通过物理网卡发送 UBOOT:ABORT 以太网帧
   python uBootEnter.py "以太网"          # 指定单个网卡（名称匹配）进行探测
 
 依赖:
-  pip install scapy requests
+  pip install scapy requests colorama
   Windows 需要安装 Npcap: https://npcap.com/
 """
 
 import sys
-import re
+import os
 import time
 import socket
 import threading
@@ -26,6 +26,21 @@ import webbrowser
 import requests
 from requests.exceptions import RequestException, ConnectionError, Timeout
 from scapy.all import *
+
+# 彩色输出支持
+try:
+    from colorama import init, Fore, Back, Style
+    init(autoreset=True)
+    COLOR_SUPPORT = True
+except ImportError:
+    # 无 colorama 时的回退方案
+    COLOR_SUPPORT = False
+    class Fore:
+        RED = GREEN = YELLOW = BLUE = CYAN = MAGENTA = WHITE = RESET = ''
+    class Back:
+        RED = GREEN = YELLOW = BLUE = ''
+    class Style:
+        BRIGHT = DIM = NORMAL = RESET_ALL = ''
 
 # ============ 配置 ============
 TARGET_MAC = "ff:ff:ff:ff:ff:ff"
@@ -51,6 +66,47 @@ success_iface = None
 received_reply_ip = None
 received_event = threading.Event()  # 线程安全的事件标志
 
+# ============ 终端输出辅助函数 ============
+
+def clear_line():
+    """清除当前行"""
+    print('\r' + ' ' * 80 + '\r', end='', flush=True)
+
+def cprint(text='', color='', style='', end='\n'):
+    """彩色打印"""
+    if text == '':
+        print()
+        return
+    print(f"{style}{color}{text}{Style.RESET_ALL}", end=end, flush=True)
+
+def success_msg(text):
+    cprint(f"  ✓ {text}", Fore.GREEN, Style.BRIGHT)
+
+def error_msg(text):
+    cprint(f"  ✗ {text}", Fore.RED, Style.BRIGHT)
+
+def warning_msg(text):
+    cprint(f"  ⚠ {text}", Fore.YELLOW)
+
+def info_msg(text):
+    cprint(f"  ℹ {text}", Fore.CYAN)
+
+def banner(text, width=60):
+    """打印横幅"""
+    cprint(f"\n{'='*width}", Fore.CYAN)
+    cprint(f"  {text}", Fore.CYAN, Style.BRIGHT)
+    cprint(f"{'='*width}", Fore.CYAN)
+
+def separator(char='─', width=60):
+    """打印分隔线"""
+    cprint(char * width, Fore.BLUE)
+
+def section_title(text):
+    """打印章节标题"""
+    cprint(f"\n{Style.BRIGHT}{text}", Fore.MAGENTA)
+
+
+# ============ 网卡检测 ============
 
 def is_physical_interface(iface):
     """
@@ -109,18 +165,19 @@ def list_physical_interfaces():
     physical = get_physical_interfaces()
 
     if not physical:
-        print("未找到物理网卡!")
-        print("\n所有接口:")
+        error_msg("未找到物理网卡!")
+        cprint("\n  所有网络接口:", Fore.WHITE)
         for i, iface in enumerate(IFACES.data.values()):
             if hasattr(iface, 'description'):
-                print(f"  [{i}] {iface.description}")
-                print(f"       名称: {iface.name}")
-                print(f"       MAC: {iface.mac if hasattr(iface, 'mac') else 'N/A'}")
+                cprint(f"    [{i}] {iface.description}", Fore.WHITE)
         sys.exit(1)
 
-    print(f"\n找到 {len(physical)} 个物理网卡:\n")
-    print(f"{'索引':<6} {'名称':<30} {'MAC':<20} {'描述'}")
-    print("-" * 90)
+    banner("网络接口列表")
+
+    # 表头
+    header = f"  {'索引':<5} {'接口名称':<30} {'MAC地址':<20} {'描述'}"
+    cprint(header, Fore.CYAN, Style.BRIGHT)
+    separator(width=80)
 
     for idx, iface in physical:
         mac = iface.mac if hasattr(iface, 'mac') else 'N/A'
@@ -128,14 +185,22 @@ def list_physical_interfaces():
         desc = iface.description if hasattr(iface, 'description') else 'N/A'
 
         # 截断过长的描述
-        if len(desc) > 40:
-            desc = desc[:37] + "..."
+        if len(desc) > 50:
+            desc = desc[:47] + "..."
         if len(name) > 30:
             name = name[:27] + "..."
 
-        print(f"[{idx:<4}] {name:<30} {mac:<20} {desc}")
+        # 判断网卡类型
+        if 'wireless' in desc.lower() or 'wi-fi' in desc.lower() or 'wlan' in desc.lower():
+            icon = '📶'
+        elif 'usb' in desc.lower():
+            icon = '🔌'
+        else:
+            icon = '🖧'
 
-    print()
+        cprint(f"  [{idx:<3}] {icon} {name:<28} {mac:<20} {desc}", Fore.WHITE)
+
+    cprint()
     return physical
 
 
@@ -150,12 +215,12 @@ def resolve_interfaces(interface_arg=None):
     physical = get_physical_interfaces()
 
     if not physical:
-        print("错误: 未找到物理网卡!")
+        error_msg("未找到物理网卡!")
         sys.exit(1)
 
     # 模式1: 所有网卡
     if interface_arg is None or interface_arg.lower() in ('all', 'auto', ''):
-        print(f"模式: 所有物理网卡 ({len(physical)} 个)")
+        info_msg(f"检测到 {len(physical)} 个物理网卡")
         return physical
 
     # 模式2: 按索引
@@ -163,10 +228,11 @@ def resolve_interfaces(interface_arg=None):
         index = int(interface_arg)
         for idx, iface in physical:
             if idx == index:
-                print(f"模式: 单网卡 (索引 {idx})")
+                desc = iface.description if hasattr(iface, 'description') else 'N/A'
+                info_msg(f"已选择: [{idx}] {desc}")
                 return [(idx, iface)]
-        print(f"错误: 索引 {index} 不在物理网卡列表中")
-        print(f"可用索引: {[p[0] for p in physical]}")
+        error_msg(f"索引 {index} 不在物理网卡列表中")
+        cprint(f"  可用索引: {[p[0] for p in physical]}", Fore.WHITE)
         sys.exit(1)
     except ValueError:
         pass
@@ -178,29 +244,30 @@ def resolve_interfaces(interface_arg=None):
     for idx, iface in physical:
         name = iface.name.lower() if hasattr(iface, 'name') else ''
         desc = iface.description.lower() if hasattr(iface, 'description') else ''
-
         if search_term in name or search_term in desc:
             matched.append((idx, iface))
 
     if len(matched) == 0:
-        print(f"错误: 未找到匹配 '{interface_arg}' 的物理网卡")
-        print(f"可用接口:")
+        error_msg(f"未找到匹配 '{interface_arg}' 的物理网卡")
+        cprint("  可用接口:", Fore.WHITE)
         for idx, iface in physical:
             desc = iface.description if hasattr(iface, 'description') else 'N/A'
-            print(f"  [{idx}] {desc}")
+            cprint(f"    [{idx}] {desc}", Fore.WHITE)
         sys.exit(1)
 
     if len(matched) > 1:
-        print(f"警告: 匹配到多个接口: '{interface_arg}'")
+        warning_msg(f"匹配到多个接口: '{interface_arg}'")
         for idx, iface in matched:
             desc = iface.description if hasattr(iface, 'description') else 'N/A'
-            print(f"  [{idx}] {desc}")
-        print(f"将使用第一个匹配项")
-        matched = [matched[0]]
+            cprint(f"    [{idx}] {desc}", Fore.YELLOW)
+        cprint()
 
-    print(f"模式: 单网卡 ({matched[0][1].name if hasattr(matched[0][1], 'name') else 'N/A'})")
+    desc = matched[0][1].description if hasattr(matched[0][1], 'description') else 'N/A'
+    info_msg(f"已选择: {desc}")
     return matched
 
+
+# ============ 数据包发送 ============
 
 def send_uboot_packet(iface, src_mac=None):
     """
@@ -241,14 +308,12 @@ def send_uboot_packet(iface, src_mac=None):
         # 发送
         sendp(packet, iface=iface, verbose=False)
         return True
-    except Exception as e:
+    except Exception:
         # 链路不通时可能失败，静默处理
         return False
 
 
-# =====================================================================
-# 可靠的接收方案：使用原始 socket + 循环轮询
-# =====================================================================
+# ============ 回复监听 ============
 
 def create_raw_listener():
     """
@@ -269,8 +334,7 @@ def create_raw_listener():
             sock.bind(('0.0.0.0', 0))
 
         return sock
-    except Exception as e:
-        print(f"[DEBUG] 创建UDP socket失败: {e}")
+    except Exception:
         return None
 
 
@@ -295,12 +359,8 @@ def create_sniff_listener(iface):
                 src_ip = None
                 if IP in pkt:
                     src_ip = pkt[IP].src
-
-                print(f"\n[收到] UBOOT:ABORTED")
                 if src_ip:
-                    print(f"[收到] 来自: {src_ip}")
                     received_reply_ip = src_ip
-
                 success = True
                 received_event.set()
 
@@ -324,32 +384,18 @@ def listen_with_raw_socket(timeout_seconds=2.0):
         return False, None
 
     start = time.time()
-
     while time.time() - start < timeout_seconds:
         try:
             data, addr = sock.recvfrom(2048)
 
-            # addr = (ip_string, port)
             src_ip = addr[0]
-            src_port = addr[1]
-
-            # 检查是否是我们的回复包
             if data == MAGIC_REPLY:
-                print(f"\n[收到] UBOOT:ABORTED 来自 {src_ip}:{src_port}")
                 sock.close()
                 return True, src_ip
-
-            # 调试：打印其他收到的包
-            # if len(data) > 0:
-            #     print(f"[DEBUG] 收到其他包: {data[:50]} 来自 {addr}")
-
         except socket.timeout:
-            # 超时正常，继续循环
             pass
-        except OSError as e:
-            if e.winerror == 10054:  # WSAECONNRESET
-                # 端口不可达等，忽略
-                pass
+        except OSError:
+            pass
 
     sock.close()
     return False, None
@@ -381,8 +427,8 @@ def listen_for_reply(interfaces, timeout=1.0):
                 if sniffer is not None:
                     sniffer.start()
                     sniffer_list.append(sniffer)
-            except Exception as e:
-                print(f"[DEBUG] 无法在 {iface.name if hasattr(iface, 'name') else iface} 上启动监听: {e}")
+            except Exception:
+                pass
 
     # 同时使用原始 socket 轮询
     start_time = time.time()
@@ -410,9 +456,7 @@ def listen_for_reply(interfaces, timeout=1.0):
     return received_event.is_set(), received_reply_ip
 
 
-# =====================================================================
-# 发送循环
-# =====================================================================
+# ============ 发送循环 ============
 
 def sender_single_interface(idx, iface):
     """单网卡模式"""
@@ -427,10 +471,9 @@ def sender_single_interface(idx, iface):
 
         result = send_uboot_packet(iface)
 
-        if result:
-            print(f"\r[{count}, {elapsed:.1f}s] ↑ 发送成功，监听中...", end="", flush=True)
-        else:
-            print(f"\r[{count}, {elapsed:.1f}s] × 发送失败", end="", flush=True)
+        status = f"{Fore.GREEN}↑{Style.RESET_ALL}" if result else f"{Fore.RED}×{Style.RESET_ALL}"
+        progress = f"[{Style.BRIGHT}{count:>3}{Style.RESET_ALL}, {elapsed:5.1f}s] {status}"
+        cprint(f"\r{progress}  监听中...", end='')
 
         # 发送后立即检查回复
         received, src_ip = listen_for_reply([(idx, iface)], timeout=0.6)
@@ -465,12 +508,11 @@ def sender_all_interfaces(interfaces):
             result = send_uboot_packet(iface)
             send_results.append(result)
 
+        status_chars = ''.join([f"{Fore.GREEN}↑{Style.RESET_ALL}" if r else f"{Fore.RED}×{Style.RESET_ALL}" for r in send_results])
+        progress = f"[{Style.BRIGHT}{count:>3}{Style.RESET_ALL}, {elapsed:5.1f}s] {status_chars}"
+        cprint(f"\r{progress}  监听中...", end='')
+
         success_count = sum(send_results)
-
-        # 显示状态
-        status_chars = ''.join(['↑' if r else '×' for r in send_results])
-        print(f"\r[{count}, {elapsed:.1f}s] {status_chars} 监听中...", end="", flush=True)
-
         if success_count > 0:
             # 在所有有发送成功的接口上检查回复
             active_ifaces = [(idx, iface) for (idx, iface), ok in zip(interfaces, send_results) if ok]
@@ -486,9 +528,7 @@ def sender_all_interfaces(interfaces):
     return count, elapsed, False
 
 
-# =====================================================================
-# 版本检测和浏览器打开
-# =====================================================================
+# ============ 连接检测和浏览器 ============
 
 def check_uboot_ready(ip_address):
     """
@@ -513,21 +553,13 @@ def check_uboot_ready(ip_address):
             if version_text.startswith(VERSION_RESPONSE_PREFIX):
                 return True, version_text
             else:
-                print(f"\n[检测] 版本格式不正确: {version_text[:50]}...")
                 return False, version_text
         else:
-            print(f"\n[检测] HTTP状态码: {response.status_code}")
             return False, None
 
-    except ConnectionError:
-        # 连接失败，HTTP服务可能还没启动
+    except (ConnectionError, Timeout):
         return False, None
-    except Timeout:
-        # 超时
-        return False, None
-    except RequestException as e:
-        # 其他网络错误
-        print(f"\n[检测] 请求异常: {e}")
+    except RequestException:
         return False, None
 
 
@@ -537,56 +569,66 @@ def wait_for_uboot_ready(ip_address):
 
     返回: (is_ready, version_string)
     """
-    print(f"\n{'='*60}")
-    print(f"  等待 U-Boot Web 后台就绪...")
-    print(f"  检测 URL: http://{ip_address}{VERSION_CHECK_URL}")
-    print(f"  超时: {VERSION_CHECK_TIMEOUT}秒")
-    print(f"{'='*60}\n")
+    url = f"http://{ip_address}{VERSION_CHECK_URL}"
+
+    banner("等待 U-Boot HTTP 服务就绪")
+    separator()
+    cprint(f"  检测地址: {Style.BRIGHT}{url}", Fore.CYAN)
+    cprint(f"  超时时间: {VERSION_CHECK_TIMEOUT} 秒", Fore.CYAN)
+    separator()
 
     start_time = time.time()
-    last_status_time = 0
+    dots = 0
 
     while time.time() - start_time < VERSION_CHECK_TIMEOUT:
         elapsed = time.time() - start_time
         remaining = VERSION_CHECK_TIMEOUT - elapsed
 
-        # 每2秒显示一次状态
-        if time.time() - last_status_time > 2.0:
-            print(f"[{elapsed:.0f}s/{VERSION_CHECK_TIMEOUT}s] 正在检测... (剩余 {remaining:.0f}s)", end="\r", flush=True)
-            last_status_time = time.time()
+        # 动态进度显示
+        dots = (dots + 1) % 4
+        progress_bar_len = 20
+        filled = int((elapsed / VERSION_CHECK_TIMEOUT) * progress_bar_len)
+        bar = f"{Fore.GREEN}{'█' * filled}{Fore.WHITE}{'░' * (progress_bar_len - filled)}{Style.RESET_ALL}"
+
+        cprint(f"\r  {bar} {remaining:3.0f}s {'...' + '.' * dots:<6}", end='')
 
         is_ready, version_text = check_uboot_ready(ip_address)
 
         if is_ready:
-            print(f"\n[✓] U-Boot 后台就绪!")
-            print(f"[✓] 版本: {version_text}")
+            cprint()
+            success_msg(f"U-Boot HTTP 服务已就绪!")
             return True, version_text
 
         # 等待后重试
         time.sleep(VERSION_CHECK_INTERVAL)
 
-    print(f"\n[✗] 超时! U-Boot 后台未能在 {VERSION_CHECK_TIMEOUT}秒 内就绪")
+    cprint()
+    error_msg(f"超时 ({VERSION_CHECK_TIMEOUT}s)")
     return False, None
 
 
 def open_browser(url):
-    """打开浏览器"""
+    """打开系统默认浏览器"""
+    cprint(f"\n  正在打开浏览器...", Fore.CYAN)
     try:
-        print(f"\n正在打开浏览器: {url}")
-        time.sleep(0.3)
+        time.sleep(0.5)
         webbrowser.open(url, new=2)
-        print("浏览器已打开")
+        success_msg(f"浏览器已打开: {Style.BRIGHT}{url}{Style.RESET_ALL}")
     except Exception as e:
-        print(f"打开浏览器失败: {e}")
-        print(f"请手动访问: {url}")
+        warning_msg(f"无法自动打开浏览器: {e}")
+        info_msg(f"请手动访问: {Style.BRIGHT}{url}{Style.RESET_ALL}")
 
 
-# =====================================================================
-# 主程序
-# =====================================================================
+# ============ 主程序 ============
 
 def main():
     global running, received_reply_ip
+
+    # 启动画面
+    banner("U-Boot Network Abort Tool")
+    cprint(f"  {Fore.CYAN}UBOOT:ABORT → {Fore.GREEN}UBOOT:ABORTED → HTTP检测 → 浏览器", Style.BRIGHT)
+    separator()
+    cprint()
 
     # 解析命令行参数
     if len(sys.argv) > 1:
@@ -601,77 +643,75 @@ def main():
     # 解析接口
     interfaces = resolve_interfaces(interface_arg)
 
-    # 显示信息
-    print(f"\n{'='*60}")
-    print(f"  U-Boot Network Abort Tool")
-    print(f"{'='*60}")
-    print(f"  目标: {TARGET_MAC}:{TARGET_PORT}")
-    print(f"  回复端口: {REPLY_PORT}")
-    print(f"  预期回复: {MAGIC_REPLY.decode()}")
-    print(f"  发送间隔: {INTERVAL}秒")
-    print(f"  监听方式: AsyncSniffer + Raw Socket")
-    print(f"  版本检测: http://<uboot-ip>{VERSION_CHECK_URL}")
-    print(f"  检测超时: {VERSION_CHECK_TIMEOUT}秒")
+    # 显示配置信息
+    section_title("📋 配置信息")
+    cprint(f"  目标地址: {Style.BRIGHT}{TARGET_IP}:{TARGET_PORT}{Style.RESET_ALL}", Fore.WHITE)
+    cprint(f"  回复端口: {Style.BRIGHT}{REPLY_PORT}{Style.RESET_ALL}", Fore.WHITE)
+    cprint(f"  发送数据: {Style.BRIGHT}{MAGIC_DATA.decode()}{Style.RESET_ALL}", Fore.WHITE)
+    cprint(f"  期望回复: {Style.BRIGHT}{MAGIC_REPLY.decode()}{Style.RESET_ALL}", Fore.WHITE)
+    cprint(f"  发送频率: {Style.BRIGHT}每 {INTERVAL}s 一次{Style.RESET_ALL}", Fore.WHITE)
 
     if len(interfaces) > 1:
-        print(f"  模式: 多网卡 ({len(interfaces)} 个)")
+        cprint(f"  工作模式: {Fore.YELLOW}多网卡探测 ({len(interfaces)} 个接口){Style.RESET_ALL}", Fore.WHITE)
         for idx, iface in interfaces:
             desc = iface.description if hasattr(iface, 'description') else 'N/A'
-            print(f"    [{idx}] {desc}")
+            cprint(f"    [{idx}] {desc}", Fore.WHITE)
     else:
         idx, iface = interfaces[0]
         desc = iface.description if hasattr(iface, 'description') else 'N/A'
-        print(f"  模式: 单网卡")
-        print(f"  接口: {desc}")
+        cprint(f"  工作模式: {Fore.YELLOW}单网卡探测{Style.RESET_ALL}", Fore.WHITE)
+        cprint(f"  选中接口: {Style.BRIGHT}{desc}{Style.RESET_ALL}", Fore.WHITE)
 
-    print(f"{'='*60}")
-    print(f"\n按 Ctrl+C 停止...\n")
+    separator()
+    cprint(f"\n  {Fore.YELLOW}按 Ctrl+C 可随时停止{Style.RESET_ALL}")
 
     try:
-        阶段1: 发送中断包并等待确认
+        # ===== 阶段1: 发送中断包 =====
+        section_title("🔍 阶段 1/3: 发送 UBOOT:ABORT 探测包")
+        separator()
+
         if len(interfaces) > 1:
             count, elapsed, success = sender_all_interfaces(interfaces)
         else:
             idx, iface = interfaces[0]
             count, elapsed, success = sender_single_interface(idx, iface)
 
-        print()
+        cprint()
 
-        if success and received_reply_ip:
-            print(f"\n{'='*60}")
-            print(f"  ✓ 收到 UBOOT:ABORTED 确认!")
-            print(f"  尝试次数: {count}")
-            print(f"  耗时: {elapsed:.1f} 秒")
-            print(f"  U-Boot IP: {received_reply_ip}")
-            print(f"{'='*60}")
+        if not success or not received_reply_ip:
+            elapsed_str = f"{elapsed:.1f}s" if 'elapsed' in dir() else "N/A"
+            count_str = str(count) if 'count' in dir() else "N/A"
+            error_msg(f"未收到回复 ({count_str} 次尝试, 耗时 {elapsed_str})")
+            cprint()
+            return
 
-            # 阶段2: 等待 U-Boot 后台就绪
-            is_ready, version_text = wait_for_uboot_ready(received_reply_ip)
+        # ===== 阶段2: 成功信息 =====
+        banner("✅ 阶段 2/3: 收到 UBOOT:ABORTED 确认!")
+        success_msg(f"尝试次数: {Style.BRIGHT}{count}{Style.RESET_ALL}")
+        success_msg(f"发送耗时: {Style.BRIGHT}{elapsed:.1f} 秒{Style.RESET_ALL}")
+        success_msg(f"U-Boot IP: {Style.BRIGHT}{received_reply_ip}{Style.RESET_ALL}")
 
-            if is_ready:
-                web_url = f"http://{received_reply_ip}"
+        # ===== 阶段3: HTTP 检测 =====
+        is_ready, version_text = wait_for_uboot_ready(received_reply_ip)
 
-                print(f"\n{'='*60}")
-                print(f"  ✓ 系统就绪!")
-                print(f"  U-Boot 版本: {version_text}")
-                print(f"  Web 后台: {web_url}")
-                print(f"{'='*60}")
+        if is_ready:
+            web_url = f"http://{received_reply_ip}"
 
-                # 打开浏览器
-                open_browser(web_url)
-            else:
-                print(f"\n{'='*60}")
-                print(f"  ✗ U-Boot 后台未能在规定时间内就绪")
-                print(f"  IP: {received_reply_ip}")
-                print(f"  请手动检查或稍后访问: http://{received_reply_ip}")
-                print(f"{'='*60}")
+            banner("🎉 阶段 3/3: U-Boot HTTP 服务就绪!")
+            success_msg(f"Web 后台: {Style.BRIGHT}{web_url}{Style.RESET_ALL}")
+            success_msg(f"U-Boot 版本: {Style.BRIGHT}{version_text}{Style.RESET_ALL}")
+            separator()
+
+            open_browser(web_url)
         else:
-            print(f"\n已停止 (尝试 {count} 次, 耗时 {elapsed:.1f}秒)")
+            error_msg("U-Boot HTTP 服务启动超时")
+            warning_msg(f"请手动检查: {Style.BRIGHT}http://{received_reply_ip}{Style.RESET_ALL}")
 
     except KeyboardInterrupt:
-        print(f"\n\n用户中断")
+        cprint(f"\n\n{Fore.YELLOW}  ⏹ 用户中断{Style.RESET_ALL}")
     finally:
         running = False
+        cprint()
 
 
 if __name__ == "__main__":
