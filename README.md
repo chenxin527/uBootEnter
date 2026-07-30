@@ -4,6 +4,8 @@
 
 通过网络中断 U-Boot 自动启动流程（参考 BreedEnter），中断成功后会自动打开系统默认浏览器并跳转到 U-Boot Web 界面。
 
+配套 U-Boot 项目：[https://github.com/chenxin527/uboot-qsdk12.5-build](https://github.com/chenxin527/uboot-qsdk12.5-build)。
+
 注：该脚本仅在 Windows 上测试可用，Linux 下可能不可用。
 
 ## 快速开始
