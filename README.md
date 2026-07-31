@@ -1,10 +1,12 @@
-# uBootEnter - U-Boot 启动中断工具
+# uBootEnter - 通过网络中断进入 U-Boot Web 恢复模式
 
 ## 项目简介
 
-通过网络中断 U-Boot 自动启动流程（参考 BreedEnter），中断成功后会自动打开系统默认浏览器并跳转到 U-Boot Web 界面。
+类似 BreedEnter，可实现免按 Reset 键进 U-Boot Web 恢复模式。
 
-配套 U-Boot 项目：[https://github.com/chenxin527/uboot-qsdk12.5-build](https://github.com/chenxin527/uboot-qsdk12.5-build)。
+需搭配配套 U-Boot 使用：[https://github.com/chenxin527/uboot-qsdk12.5-build](https://github.com/chenxin527/uboot-qsdk12.5-build)。
+
+原理：U-Boot 在 autoboot 倒计时期间会检测接收到的网络数据包，若接收到特定数据包则会自动进入 Web 恢复模式。
 
 注：该脚本仅在 Windows 上测试可用，Linux 下可能不可用。
 
@@ -24,7 +26,7 @@ Windows 需要安装 Npcap，官网下载地址：[https://npcap.com/#download](
 
 ### 3. 运行脚本
 
-先运行此脚本，再给路由器通电。默认在所有物理网卡上启用探测。
+先运行此脚本，再给路由器通电，然后等待 U-Boot 自动进入 Web 恢复模式即可。
 
 ```
 python uBootEnter.py
