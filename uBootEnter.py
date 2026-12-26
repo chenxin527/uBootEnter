@@ -15,12 +15,17 @@ uBootEnter.py - U-Boot 网络中断工具
 依赖:
   pip install scapy requests colorama
   Windows 需要安装 Npcap: https://npcap.com/
+  Linux 需要以 root 权限运行 (sudo)，且网卡需处于启用 (up) 状态
 """
 
 import sys
 import os
+import re
+import errno
 import time
+import shutil
 import socket
+import subprocess
 import threading
 import webbrowser
 import requests
@@ -58,6 +63,40 @@ VERSION_CHECK_TIMEOUT = 15  # 版本检测超时（秒）
 VERSION_CHECK_INTERVAL = 0.5  # 版本检测间隔（秒）
 VERSION_RESPONSE_PREFIX = "U-Boot"  # 版本响应前缀
 HTTP_TIMEOUT = 2  # HTTP请求超时（秒）
+
+# ============ 平台相关 (Linux) ============
+IS_LINUX = sys.platform.startswith('linux')
+SYSFS_NET_PATH = "/sys/class/net"
+
+# Linux 接口标志位 (IFF_*)
+IFF_UP = 0x1
+IFF_BROADCAST = 0x2
+IFF_LOOPBACK = 0x8
+
+# Linux 接口硬件类型 (ARPHRD_*)
+ARPHRD_ETHER = 1
+ARPHRD_LOOPBACK = 772
+
+# Linux 物理网卡命名 (eth0 / eno1 / ens33 / enp3s0 / enx<MAC> / wlan0 / wlp3s0 / wlo1)
+LINUX_PHYSICAL_IFACE_RE = re.compile(r'^(en\w*\d+|eth\d+|wl\w*\d+)$')
+
+# Linux 虚拟接口名称 (环回、网桥、veth、隧道、VPN、虚拟机网卡等)
+LINUX_VIRTUAL_IFACE_RE = re.compile(
+    r'^(lo|docker[\w-]*|br-[\w]+|br\d+|veth[\w-]*|virbr[\w-]*|lxcbr\d*|lxdbr\d*|'
+    r'vnet\d+|tun\d*|tap\d*|wg\d+|tailscale\d+|zt[0-9a-z]+|utun\d+|bond\d+|team\d+|'
+    r'ifb\d+|dummy\d+|nlmon\d*|ovs-system|(ip6)?gre(tap)?\w*|ip6tnl\d*|ipip\d*|'
+    r'tunl\d+|sit\d*|erspan\d*|vxlan\w*|geneve\d+|mac(vlan|vtap|sec)\w*|'
+    r'vmnet\d+|vboxnet\d+|bnep\d+|bat\d+|vrf\d+|pimreg\d*)$'
+)
+
+# Linux 虚拟网卡驱动 (虚拟机网卡、蓝牙等有设备链路的虚拟接口)
+LINUX_VIRTUAL_DRIVERS = {
+    'virtio_net', 'vmxnet3', 'hv_netvsc', 'xen-netfront', 'xen_netfront',
+    'veth', 'tun', 'tap', 'bridge', 'bonding', 'wireguard', 'dummy',
+    'macvlan', 'ipvlan', 'vlan', '8021q', 'vxlan', 'geneve', 'ifb', 'team',
+    'vmnet', 'vboxnet', 'mac80211_hwsim', 'netdevsim', 'bluetooth',
+    'batman-adv', 'openvswitch', 'vrf',
+}
 
 # ============ 全局状态 ============
 running = True
@@ -108,16 +147,171 @@ def section_title(text):
 
 # ============ 网卡检测 ============
 
+def iface_name(iface):
+    """获取接口名称"""
+    return getattr(iface, 'name', None) or str(iface)
+
+
+def iface_flags(iface):
+    """
+    获取接口标志位 (Linux IFF_* 位掩码)
+    取不到时返回 0
+    """
+    try:
+        return int(getattr(iface, 'flags', 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+# ---------- Linux: sysfs 接口信息 ----------
+
+_linux_iface_info_cache = {}
+
+
+def _linux_iface_info(name):
+    """
+    从 sysfs (/sys/class/net/<name>) 读取接口信息
+    返回 dict，读取失败返回 None
+    """
+    if name in _linux_iface_info_cache:
+        return _linux_iface_info_cache[name]
+
+    info = None
+    path = os.path.join(SYSFS_NET_PATH, name)
+    device_path = os.path.join(path, 'device')
+
+    if os.path.isdir(path):
+        info = {
+            'type': None,  # ARPHRD_* 类型 (ARPHRD_ETHER = 以太网)
+            'driver': None,
+            'devtype': '',
+            'has_device': os.path.exists(device_path),
+            'wireless': os.path.isdir(os.path.join(path, 'wireless')) or
+                        os.path.isdir(os.path.join(path, 'phy80211')),
+            'usb': False,
+        }
+        try:
+            with open(os.path.join(path, 'type')) as f:
+                info['type'] = int(f.read().strip(), 0)
+        except (OSError, ValueError):
+            pass
+        try:
+            info['driver'] = os.path.basename(os.readlink(os.path.join(device_path, 'driver')))
+        except OSError:
+            pass
+        try:
+            info['usb'] = '/usb' in os.readlink(device_path)
+        except OSError:
+            pass
+        try:
+            with open(os.path.join(path, 'uevent')) as f:
+                for line in f:
+                    if line.startswith('DEVTYPE='):
+                        info['devtype'] = line.split('=', 1)[1].strip()
+        except OSError:
+            pass
+
+    _linux_iface_info_cache[name] = info
+    return info
+
+
+def _linux_is_physical_interface(iface, name):
+    """
+    Linux 的接口没有驱动描述，按接口标志、名称和 sysfs 判断是否为物理网卡
+    """
+    flags = iface_flags(iface)
+
+    if flags & IFF_LOOPBACK:
+        return False
+    # 点对点/隧道接口 (tun/wg/gre 等) 没有广播标志
+    if flags and not flags & IFF_BROADCAST:
+        return False
+
+    # VLAN/无线子接口 (如 eno1.100) 和名称命中虚拟接口名单的排除
+    if '.' in name or LINUX_VIRTUAL_IFACE_RE.match(name):
+        return False
+
+    info = _linux_iface_info(name)
+    if info is None:
+        # sysfs 不可用时仅按名称判断
+        return bool(LINUX_PHYSICAL_IFACE_RE.match(name))
+
+    if info['driver'] in LINUX_VIRTUAL_DRIVERS:
+        return False
+    # 只处理以太网类型接口
+    if info['type'] not in (None, ARPHRD_ETHER):
+        return False
+
+    # 有物理设备 (PCI/USB/SDIO 等) 的接口，或名称符合物理网卡命名规则
+    return info['has_device'] or bool(LINUX_PHYSICAL_IFACE_RE.match(name))
+
+
+def iface_description(iface):
+    """
+    获取接口的可读描述
+    Windows 为驱动描述，Linux 为网卡类型和驱动名
+    """
+    name = iface_name(iface)
+    if not IS_LINUX:
+        return getattr(iface, 'description', None) or name
+
+    info = _linux_iface_info(name)
+    if info is None:
+        return name
+
+    if info['type'] == ARPHRD_LOOPBACK:
+        kind = '环回接口'
+    elif info['devtype'] == 'wlan' or info['wireless']:
+        kind = '无线网卡'
+    else:
+        kind = '以太网卡'
+    return f"{kind} ({info['driver']})" if info['driver'] else kind
+
+
+def iface_is_wireless(iface):
+    """判断是否为无线网卡"""
+    if IS_LINUX:
+        info = _linux_iface_info(iface_name(iface))
+        return bool(info and (info['devtype'] == 'wlan' or info['wireless']))
+
+    desc = (getattr(iface, 'description', '') or '').lower()
+    return 'wireless' in desc or 'wi-fi' in desc or 'wlan' in desc
+
+
+def iface_is_usb(iface):
+    """判断是否为 USB 网卡"""
+    if IS_LINUX:
+        info = _linux_iface_info(iface_name(iface))
+        return bool(info and info['usb'])
+
+    desc = (getattr(iface, 'description', '') or '').lower()
+    return 'usb' in desc
+
+
+def iface_label(iface):
+    """接口的显示标签 (Linux 下带上接口名)"""
+    desc = iface_description(iface)
+    return f"{iface_name(iface)} - {desc}" if IS_LINUX else desc
+
+
 def is_physical_interface(iface):
     """
     判断接口是否为物理网卡
     过滤掉虚拟网卡、环回接口、隧道接口等
     """
-    if not hasattr(iface, 'description') or not iface.description:
+    name = iface_name(iface)
+
+    # MAC地址检查（全0或无MAC的通常是虚拟接口）
+    mac = (getattr(iface, 'mac', None) or '').replace(':', '').replace('-', '').upper()
+    if mac in ('', '000000000000'):
         return False
 
-    desc = iface.description.lower()
-    name = iface.name.lower() if hasattr(iface, 'name') else ""
+    if IS_LINUX:
+        return _linux_is_physical_interface(iface, name)
+
+    desc = (getattr(iface, 'description', '') or '').lower()
+    if not desc:
+        return False
 
     # 虚拟网卡关键词（不区分大小写）
     virtual_keywords = [
@@ -130,19 +324,10 @@ def is_physical_interface(iface):
         'usb over ethernet',  # USB网络共享设备（可选过滤）
     ]
 
+    name = name.lower()
+
     for keyword in virtual_keywords:
         if keyword in desc or keyword in name:
-            return False
-
-    # 环回接口特征（WiFi 网卡被过滤掉了？）
-    # if hasattr(iface, 'flags'):
-    #     if iface.flags & 0x8:  # IFF_LOOPBACK
-    #         return False
-
-    # MAC地址检查（全0或无MAC的通常是虚拟接口）
-    if hasattr(iface, 'mac'):
-        mac = iface.mac.replace(':', '').replace('-', '').upper()
-        if mac == '000000000000' or mac == '':
             return False
 
     return True
@@ -168,8 +353,7 @@ def list_physical_interfaces():
         error_msg("未找到物理网卡!")
         cprint("\n  所有网络接口:", Fore.WHITE)
         for i, iface in enumerate(IFACES.data.values()):
-            if hasattr(iface, 'description'):
-                cprint(f"    [{i}] {iface.description}", Fore.WHITE)
+            cprint(f"    [{i}] {iface_name(iface)}  {iface_description(iface)}", Fore.WHITE)
         sys.exit(1)
 
     banner("网络接口列表")
@@ -180,9 +364,15 @@ def list_physical_interfaces():
     separator(width=80)
 
     for idx, iface in physical:
-        mac = iface.mac if hasattr(iface, 'mac') else 'N/A'
-        name = iface.name if hasattr(iface, 'name') else 'N/A'
-        desc = iface.description if hasattr(iface, 'description') else 'N/A'
+        mac = getattr(iface, 'mac', None) or 'N/A'
+        name = iface_name(iface)
+        desc = iface_description(iface)
+
+        # Linux 下接口未启用 (down) 时收发不了数据包，标出来
+        if IS_LINUX:
+            flags = iface_flags(iface)
+            if flags and not flags & IFF_UP:
+                desc += " [未启用]"
 
         # 截断过长的描述
         if len(desc) > 50:
@@ -191,9 +381,9 @@ def list_physical_interfaces():
             name = name[:27] + "..."
 
         # 判断网卡类型
-        if 'wireless' in desc.lower() or 'wi-fi' in desc.lower() or 'wlan' in desc.lower():
+        if iface_is_wireless(iface):
             icon = '📶'
-        elif 'usb' in desc.lower():
+        elif iface_is_usb(iface):
             icon = '🔌'
         else:
             icon = '🖧'
@@ -228,7 +418,7 @@ def resolve_interfaces(interface_arg=None):
         index = int(interface_arg)
         for idx, iface in physical:
             if idx == index:
-                desc = iface.description if hasattr(iface, 'description') else 'N/A'
+                desc = iface_label(iface)
                 info_msg(f"已选择: [{idx}] {desc}")
                 return [(idx, iface)]
         error_msg(f"索引 {index} 不在物理网卡列表中")
@@ -242,8 +432,8 @@ def resolve_interfaces(interface_arg=None):
     matched = []
 
     for idx, iface in physical:
-        name = iface.name.lower() if hasattr(iface, 'name') else ''
-        desc = iface.description.lower() if hasattr(iface, 'description') else ''
+        name = iface_name(iface).lower()
+        desc = iface_description(iface).lower()
         if search_term in name or search_term in desc:
             matched.append((idx, iface))
 
@@ -251,23 +441,82 @@ def resolve_interfaces(interface_arg=None):
         error_msg(f"未找到匹配 '{interface_arg}' 的物理网卡")
         cprint("  可用接口:", Fore.WHITE)
         for idx, iface in physical:
-            desc = iface.description if hasattr(iface, 'description') else 'N/A'
+            desc = iface_label(iface)
             cprint(f"    [{idx}] {desc}", Fore.WHITE)
         sys.exit(1)
 
     if len(matched) > 1:
         warning_msg(f"匹配到多个接口: '{interface_arg}'")
         for idx, iface in matched:
-            desc = iface.description if hasattr(iface, 'description') else 'N/A'
+            desc = iface_label(iface)
             cprint(f"    [{idx}] {desc}", Fore.YELLOW)
         cprint()
 
-    desc = matched[0][1].description if hasattr(matched[0][1], 'description') else 'N/A'
-    info_msg(f"已选择: {desc}")
+    info_msg(f"已选择: {iface_label(matched[0][1])}")
     return matched
 
 
 # ============ 数据包发送 ============
+
+# 接口名 -> [已提示过的发送错误原因]
+_send_error_reported = {}
+
+
+def report_send_error(iface, err):
+    """
+    发送失败时提示原因 (同一接口相同原因不重复提示，每个接口最多提示 3 种原因)
+    """
+    name = iface_name(iface)
+    reason = str(err)
+    reported = _send_error_reported.setdefault(name, [])
+    if reason in reported or len(reported) >= 3:
+        return
+    reported.append(reason)
+
+    hint = ''
+    if IS_LINUX and isinstance(err, OSError):
+        if err.errno == errno.ENETDOWN:
+            hint = f" (接口未启用，请执行: sudo ip link set {name} up)"
+        elif err.errno in (errno.EPERM, errno.EACCES):
+            hint = " (权限不足，请使用 sudo 运行)"
+    clear_line()
+    warning_msg(f"{iface_label(iface)} 发送失败: {reason}{hint}")
+
+
+def check_send_permission():
+    """
+    检查是否有收发原始数据包的权限
+    Linux 下需要 root 或 CAP_NET_RAW，否则收发都会失败
+    """
+    if not IS_LINUX:
+        return
+
+    try:
+        sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+        sock.close()
+    except PermissionError:
+        cprint()
+        error_msg("权限不足: Linux 下需要以 root 权限运行")
+        # 用当前解释器的完整路径，保证 sudo 下用的还是同一套 Python 环境
+        cprint(f"  请重新运行: {Style.BRIGHT}sudo {sys.executable} {os.path.abspath(sys.argv[0])}{Style.RESET_ALL}")
+        cprint()
+        sys.exit(1)
+    except OSError:
+        # 其他错误交给后续流程处理
+        pass
+
+
+def check_interfaces_up(interfaces):
+    """
+    Linux 下接口必须处于启用 (up) 状态才能收发数据包，未启用时给出提示
+    """
+    for _, iface in interfaces:
+        flags = iface_flags(iface)
+        if flags and not flags & IFF_UP:
+            name = iface_name(iface)
+            warning_msg(f"接口 {name} 未启用 (down)，无法收发数据包")
+            cprint(f"    请先执行: {Style.BRIGHT}sudo ip link set {name} up{Style.RESET_ALL}", Fore.WHITE)
+
 
 def send_uboot_packet(iface, src_mac=None):
     """
@@ -308,8 +557,9 @@ def send_uboot_packet(iface, src_mac=None):
         # 发送
         sendp(packet, iface=iface, verbose=False)
         return True
-    except Exception:
-        # 链路不通时可能失败，静默处理
+    except Exception as e:
+        # 链路不通时可能失败，提示原因后继续重试
+        report_send_error(iface, e)
         return False
 
 
@@ -341,7 +591,7 @@ def create_raw_listener():
 def create_sniff_listener(iface):
     """
     使用 Scapy AsyncSniffer 创建后台监听器。
-    返回 AsyncSniffer 对象。
+    返回: (AsyncSniffer 对象, 抓包 socket)
     """
     bpf_filter = f"udp and dst port {REPLY_PORT}"
 
@@ -364,96 +614,92 @@ def create_sniff_listener(iface):
                 success = True
                 received_event.set()
 
+    # 抓包 socket 在当前线程同步创建，保证监听线程启动前就已经在收包
+    # (AsyncSniffer 默认是在监听线程里才创建 socket 的)
+    sock = conf.L2listen(iface=iface, filter=bpf_filter)
     sniffer = AsyncSniffer(
-        iface=iface,
-        filter=bpf_filter,
+        opened_socket=sock,
         prn=process_packet,
         store=False
     )
-    return sniffer
+    return sniffer, sock
 
 
-def listen_with_raw_socket(timeout_seconds=2.0):
+def start_listeners(interfaces):
     """
-    使用原始 UDP socket 轮询接收回复。
-
-    返回: (bool, src_ip_string_or_None)
-    """
-    sock = create_raw_listener()
-    if sock is None:
-        return False, None
-
-    start = time.time()
-    while time.time() - start < timeout_seconds:
-        try:
-            data, addr = sock.recvfrom(2048)
-
-            src_ip = addr[0]
-            if data == MAGIC_REPLY:
-                sock.close()
-                return True, src_ip
-        except socket.timeout:
-            pass
-        except OSError:
-            pass
-
-    sock.close()
-    return False, None
-
-
-def listen_for_reply(interfaces, timeout=1.0):
-    """
-    监听回复
-
-    同时使用:
+    启动回复监听，同时使用:
     1. AsyncSniffer 后台监听
-    2. 原始 socket 轮询
+    2. 原始 UDP socket 轮询
 
-    只要任一方法收到回复就返回 True。
+    U-Boot 收到探测包后会立即回复且只回复一次，所以必须先启动监听再发送。
+
+    返回: [[(AsyncSniffer, 抓包 socket), ...], UDP socket]
     """
-    global success, received_reply_ip, received_event
+    global success, received_reply_ip
 
     success = False
     received_reply_ip = None
     received_event.clear()
 
     sniffer_list = []
+    for _, iface in interfaces:
+        try:
+            sniffer, sock = create_sniff_listener(iface)
+            sniffer.start()
+        except Exception:
+            # 接口监听不了时只依赖 UDP socket
+            continue
+        sniffer_list.append((sniffer, sock))
 
-    # 启动 AsyncSniffer 监听所有指定接口
-    if interfaces:
-        for _, iface in interfaces:
-            try:
-                sniffer = create_sniff_listener(iface)
-                if sniffer is not None:
-                    sniffer.start()
-                    sniffer_list.append(sniffer)
-            except Exception:
-                pass
+    return [sniffer_list, create_raw_listener()]
 
-    # 同时使用原始 socket 轮询
-    start_time = time.time()
 
-    while time.time() - start_time < timeout:
-        # 检查 AsyncSniffer 是否已收到
-        if received_event.is_set():
-            break
-
-        # 原始 socket 轮询（快速检查）
-        rc, ip = listen_with_raw_socket(timeout_seconds=0.15)
-        if rc:
-            if received_reply_ip is None:
-                received_reply_ip = ip
-            received_event.set()
-            break
-
-    # 停止所有 sniffer
-    for s in sniffer_list:
+def stop_listeners(listener):
+    """停止回复监听"""
+    for s, sock in listener[0]:
         try:
             s.stop()
-        except:
+        except Exception:
             pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+    listener[0] = []
 
-    return received_event.is_set(), received_reply_ip
+    if listener[1] is not None:
+        listener[1].close()
+        listener[1] = None
+
+
+def wait_for_reply(listener, timeout=1.0):
+    """
+    等待 U-Boot 的回复，只要任一监听方式收到回复就返回 True。
+    """
+    global received_reply_ip
+
+    start_time = time.time()
+    while time.time() - start_time < timeout:
+        # AsyncSniffer 收到回复后会设置事件标志
+        if received_event.is_set():
+            return True
+
+        # 原始 socket 轮询
+        if listener[1] is not None:
+            try:
+                data, addr = listener[1].recvfrom(2048)
+                if data == MAGIC_REPLY:
+                    received_reply_ip = addr[0]
+                    received_event.set()
+                    return True
+            except socket.timeout:
+                pass
+            except OSError:
+                # socket 出错时关闭，后续只依赖 AsyncSniffer
+                listener[1].close()
+                listener[1] = None
+
+    return received_event.is_set()
 
 
 # ============ 发送循环 ============
@@ -463,30 +709,36 @@ def sender_single_interface(idx, iface):
     global running
 
     count = 0
+    elapsed = 0.0
     start_time = time.time()
 
-    while running:
-        count += 1
-        elapsed = time.time() - start_time
+    # 先启动监听，再发送
+    listener = start_listeners([(idx, iface)])
+    try:
+        while running:
+            # 等待期间可能已收到回复
+            if received_event.is_set():
+                return count, elapsed, True
 
-        result = send_uboot_packet(iface)
+            count += 1
+            elapsed = time.time() - start_time
 
-        status = f"{Fore.GREEN}↑{Style.RESET_ALL}" if result else f"{Fore.RED}×{Style.RESET_ALL}"
-        progress = f"[{Style.BRIGHT}{count:>3}{Style.RESET_ALL}, {elapsed:5.1f}s] {status}"
-        cprint(f"\r{progress}  监听中...", end='')
+            result = send_uboot_packet(iface)
 
-        # 发送后立即检查回复
-        received, src_ip = listen_for_reply([(idx, iface)], timeout=0.6)
-        if received:
-            global received_reply_ip
-            if received_reply_ip is None:
-                received_reply_ip = src_ip
-            return count, elapsed, True
+            status = f"{Fore.GREEN}↑{Style.RESET_ALL}" if result else f"{Fore.RED}×{Style.RESET_ALL}"
+            progress = f"[{Style.BRIGHT}{count:>3}{Style.RESET_ALL}, {elapsed:5.1f}s] {status}"
+            cprint(f"\r{progress}  监听中...", end='')
 
-        # 等待后重试
-        time.sleep(INTERVAL)
+            # 发送后等待回复
+            if wait_for_reply(listener, timeout=0.6):
+                return count, elapsed, True
 
-    return count, elapsed, False
+            # 等待后重试
+            time.sleep(INTERVAL)
+
+        return count, elapsed, False
+    finally:
+        stop_listeners(listener)
 
 
 def sender_all_interfaces(interfaces):
@@ -496,36 +748,39 @@ def sender_all_interfaces(interfaces):
     global running
 
     count = 0
+    elapsed = 0.0
     start_time = time.time()
 
-    while running:
-        count += 1
-        elapsed = time.time() - start_time
-
-        # 向所有接口发送
-        send_results = []
-        for _, iface in interfaces:
-            result = send_uboot_packet(iface)
-            send_results.append(result)
-
-        status_chars = ''.join([f"{Fore.GREEN}↑{Style.RESET_ALL}" if r else f"{Fore.RED}×{Style.RESET_ALL}" for r in send_results])
-        progress = f"[{Style.BRIGHT}{count:>3}{Style.RESET_ALL}, {elapsed:5.1f}s] {status_chars}"
-        cprint(f"\r{progress}  监听中...", end='')
-
-        success_count = sum(send_results)
-        if success_count > 0:
-            # 在所有有发送成功的接口上检查回复
-            active_ifaces = [(idx, iface) for (idx, iface), ok in zip(interfaces, send_results) if ok]
-            received, src_ip = listen_for_reply(active_ifaces, timeout=0.8)
-            if received:
-                global received_reply_ip
-                if received_reply_ip is None:
-                    received_reply_ip = src_ip
+    # 先启动监听，再发送
+    listener = start_listeners(interfaces)
+    try:
+        while running:
+            # 等待期间可能已收到回复
+            if received_event.is_set():
                 return count, elapsed, True
 
-        time.sleep(INTERVAL)
+            count += 1
+            elapsed = time.time() - start_time
 
-    return count, elapsed, False
+            # 向所有接口发送
+            send_results = []
+            for _, iface in interfaces:
+                result = send_uboot_packet(iface)
+                send_results.append(result)
+
+            status_chars = ''.join([f"{Fore.GREEN}↑{Style.RESET_ALL}" if r else f"{Fore.RED}×{Style.RESET_ALL}" for r in send_results])
+            progress = f"[{Style.BRIGHT}{count:>3}{Style.RESET_ALL}, {elapsed:5.1f}s] {status_chars}"
+            cprint(f"\r{progress}  监听中...", end='')
+
+            # 发送后等待回复
+            if wait_for_reply(listener, timeout=0.8):
+                return count, elapsed, True
+
+            time.sleep(INTERVAL)
+
+        return count, elapsed, False
+    finally:
+        stop_listeners(listener)
 
 
 # ============ 连接检测和浏览器 ============
@@ -607,15 +862,71 @@ def wait_for_uboot_ready(ip_address):
     return False, None
 
 
+def _open_browser_as_user(url):
+    """
+    Linux 下以 root 运行时，用 sudo 的原用户身份打开浏览器
+    (root 访问不到原用户的图形会话)。返回发起打开的用户名，失败返回 None
+    """
+    user = os.environ.get('SUDO_USER', '')
+    if not user or user == 'root' or shutil.which('xdg-open') is None:
+        return None
+
+    try:
+        import pwd
+        pw = pwd.getpwnam(user)
+    except (ImportError, KeyError):
+        return None
+
+    runtime_dir = f"/run/user/{pw.pw_uid}"
+    if not os.path.isdir(runtime_dir):
+        return None
+
+    # 浏览器需要在原用户的图形会话环境中启动
+    env = {
+        'HOME': pw.pw_dir,
+        'USER': user,
+        'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
+        'XDG_RUNTIME_DIR': runtime_dir,
+        'DBUS_SESSION_BUS_ADDRESS': f'unix:path={runtime_dir}/bus',
+        'DISPLAY': os.environ.get('DISPLAY', ':0'),
+    }
+    for key in ('WAYLAND_DISPLAY', 'XAUTHORITY', 'XDG_SESSION_TYPE', 'LANG'):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+
+    try:
+        subprocess.Popen(
+            ['sudo', '-u', user, '--', 'env'] + [f'{k}={v}' for k, v in env.items()] + ['xdg-open', url],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+    except OSError:
+        return None
+    return user
+
+
 def open_browser(url):
     """打开系统默认浏览器"""
     cprint(f"\n  正在打开浏览器...", Fore.CYAN)
+    time.sleep(0.5)
+
+    # root 访问不到原用户的图形会话，改用 sudo 的原用户身份打开
+    if IS_LINUX and os.geteuid() == 0:
+        user = _open_browser_as_user(url)
+        if user:
+            info_msg(f"已请求以用户 {Style.BRIGHT}{user}{Style.RESET_ALL} 的身份打开浏览器")
+            cprint(f"  {Fore.CYAN}  若浏览器未自动打开，请手动访问: {Style.BRIGHT}{url}{Style.RESET_ALL}")
+            return
+
     try:
-        time.sleep(0.5)
-        webbrowser.open(url, new=2)
-        success_msg(f"浏览器已打开: {Style.BRIGHT}{url}{Style.RESET_ALL}")
+        opened = webbrowser.open(url, new=2)
     except Exception as e:
+        opened = False
         warning_msg(f"无法自动打开浏览器: {e}")
+
+    if opened:
+        success_msg(f"浏览器已打开: {Style.BRIGHT}{url}{Style.RESET_ALL}")
+    else:
+        warning_msg("无法自动打开浏览器")
         info_msg(f"请手动访问: {Style.BRIGHT}{url}{Style.RESET_ALL}")
 
 
@@ -640,8 +951,12 @@ def main():
     else:
         interface_arg = None
 
+    # Linux 下需要 root 权限才能收发数据包 (list 不需要)
+    check_send_permission()
+
     # 解析接口
     interfaces = resolve_interfaces(interface_arg)
+    check_interfaces_up(interfaces)
 
     # 显示配置信息
     section_title("📋 配置信息")
@@ -654,11 +969,11 @@ def main():
     if len(interfaces) > 1:
         cprint(f"  工作模式: {Fore.YELLOW}多网卡探测 ({len(interfaces)} 个接口){Style.RESET_ALL}", Fore.WHITE)
         for idx, iface in interfaces:
-            desc = iface.description if hasattr(iface, 'description') else 'N/A'
+            desc = iface_label(iface)
             cprint(f"    [{idx}] {desc}", Fore.WHITE)
     else:
         idx, iface = interfaces[0]
-        desc = iface.description if hasattr(iface, 'description') else 'N/A'
+        desc = iface_label(iface)
         cprint(f"  工作模式: {Fore.YELLOW}单网卡探测{Style.RESET_ALL}", Fore.WHITE)
         cprint(f"  选中接口: {Style.BRIGHT}{desc}{Style.RESET_ALL}", Fore.WHITE)
 
